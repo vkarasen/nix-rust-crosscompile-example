@@ -29,8 +29,8 @@
 
         # Rust toolchain with cross-compilation support
         toolchain = fenix.packages.${system}.combine [
-          fenix.packages.${system}.complete.toolchain
-          fenix.packages.${system}.targets.aarch64-unknown-linux-gnu.latest.rust-std
+          fenix.packages.${system}.stable.toolchain
+          fenix.packages.${system}.targets.aarch64-unknown-linux-gnu.stable.rust-std
         ];
 
         # Single naersk instance with our custom toolchain
@@ -92,7 +92,7 @@
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
             # Rust toolchain with cross-compilation support
-            (fenix.packages.${system}.complete.withComponents [
+            (fenix.packages.${system}.stable.withComponents [
               "cargo"
               "clippy"
               "rust-src"
@@ -101,7 +101,7 @@
             ])
 
             # Cross-compilation targets and tools
-            fenix.packages.${system}.targets.aarch64-unknown-linux-gnu.latest.rust-std
+            fenix.packages.${system}.targets.aarch64-unknown-linux-gnu.stable.rust-std
             pkgsCross.aarch64-multiplatform.stdenv.cc
 
             # Additional development tools
