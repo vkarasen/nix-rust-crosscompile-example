@@ -13,127 +13,134 @@
     };
   };
 
-  outputs = { self, nixpkgs, fenix, naersk }:
-    let
-      # Define build targets with their cross-compilation configurations
-      buildTargets = {
-        "x86_64-linux" = {
-          crossSystemConfig = "x86_64-unknown-linux-musl";
-          rustTarget = "x86_64-unknown-linux-musl";
-        };
-
-        "aarch64-linux" = {
-          crossSystemConfig = "aarch64-unknown-linux-musl";
-          rustTarget = "aarch64-unknown-linux-musl";
-        };
-
-        "x86_64-windows" = {
-          crossSystemConfig = "x86_64-w64-mingw32";
-          rustTarget = "x86_64-pc-windows-gnu";
-          makeBuildPackageAttrs = pkgsCross: {
-            depsBuildBuild = [
-              pkgsCross.stdenv.cc
-              pkgsCross.windows.pthreads
-            ];
-          };
-        };
+  outputs = {
+    self,
+    nixpkgs,
+    fenix,
+    naersk,
+  }: let
+    # Supported build targets and their configurations
+    buildTargets = {
+      x86_64-linux = {
+        crossSystemConfig = "x86_64-unknown-linux-musl";
+        rustTarget = "x86_64-unknown-linux-musl";
       };
+      aarch64-linux = {
+        crossSystemConfig = "aarch64-unknown-linux-musl";
+        rustTarget = "aarch64-unknown-linux-musl";
+      };
+      x86_64-windows = {
+        crossSystemConfig = "x86_64-w64-mingw32";
+        rustTarget = "x86_64-pc-windows-gnu";
+        # Windows-specific build dependencies
+        extraDeps = pkgsCross: [
+          pkgsCross.stdenv.cc
+          pkgsCross.windows.pthreads
+        ];
+      };
+    };
 
-      # eachSystem [system] (system: ...)
-      #
-      # Returns an attrset with a key for every system in the given array, with
-      # the key's value being the result of calling the callback with that key.
-      eachSystem = supportedSystems: callback: builtins.foldl'
-        (overall: system: overall // { ${system} = callback system; })
-        {}
-        supportedSystems;
+    supportedSystems = builtins.attrNames buildTargets;
 
-      # eachCrossSystem [system] (buildSystem: targetSystem: ...)
-      #
-      # Returns an attrset with a key "$buildSystem.cross-$targetSystem" for
-      # every combination of the elements of the array of system strings. The
-      # value of the attrs will be the result of calling the callback with each
-      # combination.
-      #
-      # There will also be keys "$system.default", which are aliases of
-      # "$system.cross-$system" for every system.
-      #
-      eachCrossSystem = supportedSystems: callback:
-        eachSystem supportedSystems (buildSystem: builtins.foldl'
-          (inner: targetSystem: inner // {
-            "cross-${targetSystem}" = callback buildSystem targetSystem;
-          })
-          { default = callback buildSystem buildSystem; }
-          supportedSystems
-        );
+    # Helper: Apply function to each system
+    eachSystem = systems: f:
+      builtins.foldl'
+      (acc: system: acc // {${system} = f system;})
+      {}
+      systems;
 
-      mkPkgs = buildSystem: targetSystem: import nixpkgs ({
-        system = buildSystem;
-      } // (if targetSystem == null then {} else {
-        # The nixpkgs cache doesn't have any packages where cross-compiling has
-        # been enabled, even if the target platform is actually the same as the
-        # build platform (and therefore it's not really cross-compiling). So we
-        # only set up the cross-compiling config if the target platform is
-        # different.
-        crossSystem.config = buildTargets.${targetSystem}.crossSystemConfig;
-      }));
+    # Helper: Generate cross-compilation packages for all system combinations
+    eachCrossSystem = systems: f:
+      eachSystem systems (
+        buildSystem:
+          builtins.foldl'
+          (acc: targetSystem:
+            acc
+            // {
+              "cross-${targetSystem}" = f buildSystem targetSystem;
+            })
+          {default = f buildSystem buildSystem;}
+          systems
+      );
 
-    in {
-      packages = eachCrossSystem
-        (builtins.attrNames buildTargets)
-        (buildSystem: targetSystem: let
-          pkgs = mkPkgs buildSystem null;
-          pkgsCross = mkPkgs buildSystem targetSystem;
-          rustTarget = buildTargets.${targetSystem}.rustTarget;
+    # Helper: Create nixpkgs with optional cross-compilation
+    mkPkgs = buildSystem: targetSystem: let
+      baseArgs = {system = buildSystem;};
+      crossArgs =
+        if targetSystem == null || buildSystem == targetSystem
+        then {}
+        else {crossSystem.config = buildTargets.${targetSystem}.crossSystemConfig;};
+    in
+      import nixpkgs (baseArgs // crossArgs);
 
-          fenixPkgs = fenix.packages.${buildSystem};
+    # Helper: Create Rust toolchain for target
+    mkToolchain = buildSystem: rustTarget: let
+      fenixPkgs = fenix.packages.${buildSystem};
+    in
+      fenixPkgs.combine [
+        fenixPkgs.stable.rustc
+        fenixPkgs.stable.cargo
+        fenixPkgs.targets.${rustTarget}.stable.rust-std
+      ];
 
-          # Use stable toolchain with specific target support
-          toolchain = fenixPkgs.combine [
-            fenixPkgs.stable.rustc
-            fenixPkgs.stable.cargo
-            fenixPkgs.targets.${rustTarget}.stable.rust-std
-          ];
+    # Helper: Create common Rust build flags
+    mkRustFlags = targetCC: [
+      "-C"
+      "target-feature=+crt-static"
+      "-C"
+      "link-args=-static"
+      "-C"
+      "linker=${targetCC}"
+    ];
+  in {
+    packages = eachCrossSystem supportedSystems (
+      buildSystem: targetSystem: let
+        pkgs = mkPkgs buildSystem null;
+        pkgsCross = mkPkgs buildSystem targetSystem;
+        target = buildTargets.${targetSystem};
 
-          buildPackageAttrs = if
-            builtins.hasAttr "makeBuildPackageAttrs" buildTargets.${targetSystem}
-          then
-            buildTargets.${targetSystem}.makeBuildPackageAttrs pkgsCross
-          else
-            {};
+        toolchain = mkToolchain buildSystem target.rustTarget;
+        targetCC = "${pkgsCross.stdenv.cc}/bin/${pkgsCross.stdenv.cc.targetPrefix}cc";
 
-          naersk-lib = pkgs.callPackage naersk {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
+        naersk-lib = pkgs.callPackage naersk {
+          cargo = toolchain;
+          rustc = toolchain;
+        };
 
-          in
-          naersk-lib.buildPackage (buildPackageAttrs // rec {
-            src = ./.;
-            strictDeps = true;
-            doCheck = false;
+        # Base build configuration
+        baseConfig = {
+          src = ./.;
+          strictDeps = true;
+          doCheck = false;
 
-            # Required for cross-compilation, especially for ring crate
-            TARGET_CC = "${pkgsCross.stdenv.cc}/bin/${pkgsCross.stdenv.cc.targetPrefix}cc";
+          TARGET_CC = targetCC;
+          CARGO_BUILD_TARGET = target.rustTarget;
+          CARGO_BUILD_RUSTFLAGS = mkRustFlags targetCC;
+        };
 
-            CARGO_BUILD_TARGET = rustTarget;
-            CARGO_BUILD_RUSTFLAGS = [
-              "-C" "target-feature=+crt-static"
-              "-C" "link-args=-static"
-              # https://github.com/rust-lang/cargo/issues/4133
-              "-C" "linker=${TARGET_CC}"
-            ];
-          })
-        );
+        # Add target-specific dependencies if defined
+        extraConfig =
+          if builtins.hasAttr "extraDeps" target
+          then {depsBuildBuild = target.extraDeps pkgsCross;}
+          else {};
+      in
+        naersk-lib.buildPackage (baseConfig // extraConfig)
+    );
 
-      # Development shells for each supported system
-      devShells = eachSystem (builtins.attrNames buildTargets) (system: {
-        default = let
-          pkgs = nixpkgs.legacyPackages.${system};
-          fenixPkgs = fenix.packages.${system};
-        in pkgs.mkShell {
+    devShells = eachSystem supportedSystems (
+      system: let
+        pkgs = nixpkgs.legacyPackages.${system};
+        fenixPkgs = fenix.packages.${system};
+
+        # Cross-compilation linker environment variables
+        crossLinkers = {
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc}/bin/aarch64-unknown-linux-musl-gcc";
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-gcc";
+        };
+      in {
+        default = pkgs.mkShell {
           buildInputs = with pkgs; [
-            # Rust toolchain with cross-compilation support
+            # Rust development toolchain
             (fenixPkgs.stable.withComponents [
               "cargo"
               "clippy"
@@ -147,27 +154,30 @@
             fenixPkgs.targets.aarch64-unknown-linux-musl.stable.rust-std
             fenixPkgs.targets.x86_64-pc-windows-gnu.stable.rust-std
 
-            # Cross-compilation tools
+            # Cross-compilation toolchains
             pkgsCross.aarch64-multiplatform.stdenv.cc
             pkgsCross.mingwW64.stdenv.cc
 
-            # Additional development tools
+            # Development utilities
             cargo-watch
             cargo-edit
           ];
 
-          # Environment variables for cross-compilation
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc}/bin/aarch64-unknown-linux-musl-gcc";
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-gcc";
+          # Set up cross-compilation environment
+          inherit
+            (crossLinkers)
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+            CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER
+            ;
         };
-      });
+      }
+    );
 
-      # Apps for easy running (native builds only)
-      apps = eachSystem (builtins.attrNames buildTargets) (system: {
-        default = {
-          type = "app";
-          program = "${self.packages.${system}.default}/bin/hello-rust";
-        };
-      });
-    };
+    apps = eachSystem supportedSystems (system: {
+      default = {
+        type = "app";
+        program = "${self.packages.${system}.default}/bin/hello-rust";
+      };
+    });
+  };
 }
